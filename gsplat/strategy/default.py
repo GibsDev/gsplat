@@ -45,7 +45,7 @@ class DefaultStrategy(Strategy):
         refine_scale2d_stop_iter (int): Stop refining GSs based on 2d scale after this
           iteration. Default is 0. Set to a positive value to enable this feature.
         refine_start_iter (int): Start refining GSs after this iteration. Default is 500.
-        refine_stop_iter (int): Stop refining GSs after this iteration. Default is 15_000.
+        refine_stop_iter (int): Stop refining GSs after this iteration. Default is 25_000.
         reset_every (int): Reset opacities every this steps. Default is 3000.
         refine_every (int): Refine GSs every this steps. Default is 100.
         pause_refine_after_reset (int): Pause refining GSs until this number of steps after
@@ -84,7 +84,7 @@ class DefaultStrategy(Strategy):
     prune_scale2d: float = 0.15
     refine_scale2d_stop_iter: int = 0
     refine_start_iter: int = 500
-    refine_stop_iter: int = 15_000
+    refine_stop_iter: int = 25_000
     reset_every: int = 3000
     refine_every: int = 100
     pause_refine_after_reset: int = 0

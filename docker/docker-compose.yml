@@ -1,0 +1,25 @@
+services:
+  gsplat:
+    container_name: gsplat
+    image: "gsplat:latest"
+    ipc: host
+    pid: host
+    privileged: true
+    tty: true
+    stdin_open: true
+    network_mode: "host"
+    cpus: 32
+    mem_limit: 120GB
+    build:
+      context: ../
+      dockerfile: ./docker/Dockerfile
+    volumes:
+      - ~/:/workspace/home:delegated
+      - ${PWD}/..:/workspace:delegated
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
