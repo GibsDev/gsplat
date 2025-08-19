@@ -53,6 +53,40 @@ def _resize_image_folder(image_dir: str, resized_dir: str, factor: int) -> str:
     return resized_dir
 
 
+def _load_mask(mask_path: str, target_size: Optional[tuple] = None) -> Optional[np.ndarray]:
+    """Load and optionally resize a mask image."""
+    if mask_path is None or not os.path.exists(mask_path):
+        return None
+    
+    try:
+        # Load mask as grayscale
+        mask = imageio.imread(mask_path)
+        if len(mask.shape) == 3:
+            # Convert RGB to grayscale if needed
+            mask = mask[..., 0] if mask.shape[2] > 0 else mask
+        elif len(mask.shape) == 2:
+            pass  # Already grayscale
+        else:
+            print(f"[Parser] Warning: Unexpected mask shape {mask.shape} for {mask_path}")
+            return None
+            
+        # Convert to boolean (assume non-zero values are True)
+        mask = mask > 0
+        
+        # Resize if target size is specified
+        if target_size is not None:
+            target_width, target_height = target_size
+            if mask.shape[:2] != (target_height, target_width):
+                mask_pil = Image.fromarray(mask.astype(np.uint8) * 255)
+                mask_pil = mask_pil.resize((target_width, target_height), Image.NEAREST)
+                mask = np.array(mask_pil) > 0
+        
+        return mask
+    except Exception as e:
+        print(f"[Parser] Error loading mask {mask_path}: {e}")
+        return None
+
+
 class Parser:
     """COLMAP parser."""
 
@@ -198,6 +232,26 @@ class Parser:
         colmap_to_image = dict(zip(colmap_files, image_files))
         image_paths = [os.path.join(image_dir, colmap_to_image[f]) for f in image_names]
 
+        # Load masks if available
+        mask_dir = os.path.join(data_dir, "masks")
+        mask_paths = []
+        if os.path.exists(mask_dir):
+            print(f"[Parser] Found mask directory: {mask_dir}")
+            # Create mask paths following the specification:
+            # For image_path/abc/012.jpg, mask should be mask_path/abc/012.jpg.png
+            for image_name in image_names:
+                # Get the relative path from colmap
+                mask_name = image_name + ".png"
+                mask_path = os.path.join(mask_dir, mask_name)
+                if os.path.exists(mask_path):
+                    mask_paths.append(mask_path)
+                else:
+                    mask_paths.append(None)
+                    print(f"[Parser] Warning: Mask not found for {image_name} at {mask_path}")
+        else:
+            print(f"[Parser] No mask directory found at {mask_dir}")
+            mask_paths = [None] * len(image_names)
+
         # 3D points and {image_name -> [point_idx]}
         points = manager.points3D.astype(np.float32)
         points_err = manager.point3D_errors.astype(np.float32)
@@ -247,12 +301,13 @@ class Parser:
 
         self.image_names = image_names  # List[str], (num_images,)
         self.image_paths = image_paths  # List[str], (num_images,)
+        self.mask_paths = mask_paths  # List[Optional[str]], (num_images,)
         self.camtoworlds = camtoworlds  # np.ndarray, (num_images, 4, 4)
         self.camera_ids = camera_ids  # List[int], (num_images,)
         self.Ks_dict = Ks_dict  # Dict of camera_id -> K
         self.params_dict = params_dict  # Dict of camera_id -> params
         self.imsize_dict = imsize_dict  # Dict of camera_id -> (width, height)
-        self.mask_dict = mask_dict  # Dict of camera_id -> mask
+        self.mask_dict = mask_dict  # Dict of camera_id -> mask (for undistortion masks)
         self.points = points  # np.ndarray, (num_points, 3)
         self.points_err = points_err  # np.ndarray, (num_points,)
         self.points_rgb = points_rgb  # np.ndarray, (num_points, 3)
@@ -378,7 +433,14 @@ class Dataset:
         K = self.parser.Ks_dict[camera_id].copy()  # undistorted K
         params = self.parser.params_dict[camera_id]
         camtoworlds = self.parser.camtoworlds[index]
-        mask = self.parser.mask_dict[camera_id]
+        
+        # Load per-image mask
+        mask_path = self.parser.mask_paths[index]
+        target_size = (image.shape[1], image.shape[0])  # (width, height)
+        mask = _load_mask(mask_path, target_size)
+        
+        # Get undistortion mask for this camera (if any)
+        undistort_mask = self.parser.mask_dict[camera_id]
 
         if len(params) > 0:
             # Images are distorted. Undistort them.
@@ -387,8 +449,26 @@ class Dataset:
                 self.parser.mapy_dict[camera_id],
             )
             image = cv2.remap(image, mapx, mapy, cv2.INTER_LINEAR)
+            
+            # Also undistort the mask if it exists
+            if mask is not None:
+                mask_uint8 = (mask.astype(np.uint8) * 255)
+                mask_undist = cv2.remap(mask_uint8, mapx, mapy, cv2.INTER_NEAREST)
+                mask = mask_undist > 0
+            
             x, y, w, h = self.parser.roi_undist_dict[camera_id]
             image = image[y : y + h, x : x + w]
+            
+            # Crop mask to ROI
+            if mask is not None:
+                mask = mask[y : y + h, x : x + w]
+            
+            # Combine with undistortion mask if it exists
+            if undistort_mask is not None:
+                if mask is not None:
+                    mask = mask & undistort_mask
+                else:
+                    mask = undistort_mask
 
         if self.patch_size is not None:
             # Random crop.
@@ -398,6 +478,10 @@ class Dataset:
             image = image[y : y + self.patch_size, x : x + self.patch_size]
             K[0, 2] -= x
             K[1, 2] -= y
+            
+            # Crop mask as well
+            if mask is not None:
+                mask = mask[y : y + self.patch_size, x : x + self.patch_size]
 
         data = {
             "K": torch.from_numpy(K).float(),

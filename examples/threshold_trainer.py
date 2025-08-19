@@ -538,8 +538,6 @@ class Runner:
             with_eval3d=self.cfg.with_eval3d,
             **kwargs,
         )
-        if masks is not None:
-            render_colors[~masks] = 0
         return render_colors, render_alphas, info
 
     def train(self):
@@ -646,7 +644,6 @@ class Runner:
                 far_plane=cfg.far_plane,
                 image_ids=image_ids,
                 render_mode="RGB+ED" if cfg.depth_loss else "RGB",
-                masks=masks,
             )
             if renders.shape[-1] == 4:
                 colors, depths = renders[..., 0:3], renders[..., 3:4]
@@ -680,10 +677,27 @@ class Runner:
             )
 
             # loss
-            l1loss = F.l1_loss(colors, pixels)
-            ssimloss = 1.0 - fused_ssim(
-                colors.permute(0, 3, 1, 2), pixels.permute(0, 3, 1, 2), padding="valid"
-            )
+            if masks is not None:
+                # Apply masks only during loss calculation, not to rendered output
+                masked_colors = colors[masks]  # [N_valid, 3] where N_valid is number of valid pixels
+                masked_pixels = pixels[masks]  # [N_valid, 3]
+                l1loss = F.l1_loss(masked_colors, masked_pixels)
+                
+                # For SSIM, we need to keep spatial structure, so we zero out masked regions
+                # but only for loss computation
+                colors_for_ssim = colors.clone()
+                pixels_for_ssim = pixels.clone()
+                colors_for_ssim[~masks] = 0
+                pixels_for_ssim[~masks] = 0
+                ssimloss = 1.0 - fused_ssim(
+                    colors_for_ssim.permute(0, 3, 1, 2), pixels_for_ssim.permute(0, 3, 1, 2), padding="valid"
+                )
+            else:
+                # No masks, compute loss normally
+                l1loss = F.l1_loss(colors, pixels)
+                ssimloss = 1.0 - fused_ssim(
+                    colors.permute(0, 3, 1, 2), pixels.permute(0, 3, 1, 2), padding="valid"
+                )
             loss = l1loss * (1.0 - cfg.ssim_lambda) + ssimloss * cfg.ssim_lambda
             if cfg.depth_loss:
                 # query depths from depth map
@@ -933,7 +947,6 @@ class Runner:
                 sh_degree=cfg.sh_degree,
                 near_plane=cfg.near_plane,
                 far_plane=cfg.far_plane,
-                masks=masks,
             )  # [1, H, W, 3]
             torch.cuda.synchronize()
             ellipse_time += max(time.time() - tic, 1e-10)
@@ -952,9 +965,37 @@ class Runner:
 
                 pixels_p = pixels.permute(0, 3, 1, 2)  # [1, 3, H, W]
                 colors_p = colors.permute(0, 3, 1, 2)  # [1, 3, H, W]
-                metrics["psnr"].append(self.psnr(colors_p, pixels_p))
-                metrics["ssim"].append(self.ssim(colors_p, pixels_p))
-                metrics["lpips"].append(self.lpips(colors_p, pixels_p))
+                
+                # Apply masks to evaluation metrics if available
+                if masks is not None:
+                    # For pixel-wise metrics, only evaluate on valid pixels
+                    masked_colors_p = colors_p[:, :, masks[0]]  # [1, 3, N_valid]
+                    masked_pixels_p = pixels_p[:, :, masks[0]]  # [1, 3, N_valid]
+                    
+                    # Reshape back to spatial format for PSNR calculation
+                    # We'll compute PSNR on valid pixels only
+                    if masked_colors_p.numel() > 0:
+                        # Compute MSE manually for masked regions
+                        mse = torch.mean((masked_colors_p - masked_pixels_p) ** 2)
+                        psnr_val = 10 * torch.log10(1.0 / (mse + 1e-8))
+                        metrics["psnr"].append(psnr_val)
+                    else:
+                        # No valid pixels, use full image
+                        metrics["psnr"].append(self.psnr(colors_p, pixels_p))
+                    
+                    # For SSIM and LPIPS, zero out masked regions but keep spatial structure
+                    colors_p_masked = colors_p.clone()
+                    pixels_p_masked = pixels_p.clone()
+                    colors_p_masked[:, :, ~masks[0]] = 0
+                    pixels_p_masked[:, :, ~masks[0]] = 0
+                    
+                    metrics["ssim"].append(self.ssim(colors_p_masked, pixels_p_masked))
+                    metrics["lpips"].append(self.lpips(colors_p_masked, pixels_p_masked))
+                else:
+                    # No masks, compute metrics normally
+                    metrics["psnr"].append(self.psnr(colors_p, pixels_p))
+                    metrics["ssim"].append(self.ssim(colors_p, pixels_p))
+                    metrics["lpips"].append(self.lpips(colors_p, pixels_p))
                 if cfg.use_bilateral_grid:
                     cc_colors = color_correct(colors, pixels)
                     cc_colors_p = cc_colors.permute(0, 3, 1, 2)  # [1, 3, H, W]
