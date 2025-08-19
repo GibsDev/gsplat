@@ -15,6 +15,7 @@ import tqdm
 import tyro
 import viser
 import yaml
+from torch.utils.data import WeightedRandomSampler
 from datasets.colmap import Dataset, Parser
 from datasets.traj import (
     generate_ellipse_path_z,
@@ -38,6 +39,144 @@ from gsplat.rendering import rasterization
 from gsplat.strategy import DefaultStrategy, MCMCStrategy
 from gsplat_viewer import GsplatViewer, GsplatRenderTabState
 from nerfview import CameraState, RenderTabState, apply_float_colormap
+
+
+class AdaptiveSampler:
+    """Handles adaptive sampling of training images based on normalized loss values."""
+    
+    def __init__(self, dataset_size: int, max_extra_iterations: int = 10, 
+                 loss_history_window: int = 100, loss_threshold_factor: float = 1.2):
+        self.dataset_size = dataset_size
+        self.max_extra_iterations = max_extra_iterations
+        self.loss_history_window = loss_history_window
+        self.loss_threshold_factor = loss_threshold_factor
+        
+        # Track per-image loss history and metadata
+        self.loss_history = defaultdict(list)  # image_id -> list of normalized losses
+        self.pixel_counts = {}  # image_id -> number of valid pixels (for normalization)
+        self.current_epoch_samples = defaultdict(int)  # image_id -> sample count this epoch
+        self.global_loss_stats = []  # Global loss statistics for normalization
+        
+    def update_loss(self, image_id: int, l1_loss: float, ssim_loss: float, 
+                   valid_pixel_count: int, total_pixel_count: int):
+        """Update loss history for an image with proper normalization."""
+        # Store pixel count for this image
+        self.pixel_counts[image_id] = valid_pixel_count
+        
+        # Normalize losses by valid pixel count to make them comparable
+        # Use per-pixel loss for fair comparison
+        normalized_l1 = l1_loss / max(valid_pixel_count, 1)
+        normalized_ssim = ssim_loss / max(valid_pixel_count, 1)
+        
+        # Combined normalized loss
+        normalized_loss = normalized_l1 + normalized_ssim
+        
+        # Store in history
+        history = self.loss_history[image_id]
+        history.append(normalized_loss)
+        
+        # Keep only recent history
+        if len(history) > self.loss_history_window:
+            history.pop(0)
+        
+        # Update global statistics for percentile-based normalization
+        self.global_loss_stats.append(normalized_loss)
+        if len(self.global_loss_stats) > self.loss_history_window * self.dataset_size:
+            self.global_loss_stats.pop(0)
+    
+    def get_loss_percentile(self, image_id: int) -> float:
+        """Get the percentile rank of this image's average loss."""
+        if image_id not in self.loss_history or not self.loss_history[image_id]:
+            return 0.9  # High percentile for unseen images
+        
+        if not self.global_loss_stats:
+            return 0.5
+            
+        avg_loss = sum(self.loss_history[image_id]) / len(self.loss_history[image_id])
+        
+        # Calculate percentile rank
+        sorted_losses = sorted(self.global_loss_stats)
+        percentile = 0.0
+        for loss in sorted_losses:
+            if loss <= avg_loss:
+                percentile += 1.0
+            else:
+                break
+        
+        return percentile / len(sorted_losses)
+    
+    def get_extra_iterations(self, image_id: int) -> int:
+        """Calculate number of extra iterations based on loss percentile."""
+        percentile = self.get_loss_percentile(image_id)
+        
+        # Scale extra iterations based on percentile
+        # Images in top 20% get most extra iterations
+        # Images in bottom 50% get no extra iterations
+        if percentile < 0.5:
+            return 0
+        elif percentile < 0.7:
+            return int(self.max_extra_iterations * 0.2)  # 20% of max
+        elif percentile < 0.8:
+            return int(self.max_extra_iterations * 0.4)  # 40% of max
+        elif percentile < 0.9:
+            return int(self.max_extra_iterations * 0.7)  # 70% of max
+        else:
+            return self.max_extra_iterations  # Full extra iterations for worst 10%
+    
+    def should_sample_again(self, image_id: int) -> bool:
+        """Determine if an image should be sampled again this epoch."""
+        # Always allow at least one sample per epoch
+        if self.current_epoch_samples[image_id] == 0:
+            return True
+            
+        # Check if we should give this image extra iterations
+        max_samples_for_image = 1 + self.get_extra_iterations(image_id)
+        return self.current_epoch_samples[image_id] < max_samples_for_image
+    
+    def record_sample(self, image_id: int):
+        """Record that an image was sampled."""
+        self.current_epoch_samples[image_id] += 1
+    
+    def new_epoch(self):
+        """Reset epoch counters."""
+        self.current_epoch_samples.clear()
+    
+    def get_sampling_weights(self) -> np.ndarray:
+        """Get sampling weights for all images based on their normalized losses."""
+        weights = np.ones(self.dataset_size)
+        
+        if not self.loss_history:
+            return weights
+        
+        # Calculate weights based on extra iterations each image should get
+        for i in range(self.dataset_size):
+            extra_iterations = self.get_extra_iterations(i)
+            # Base weight of 1.0 + extra weight for additional samples
+            weights[i] = 1.0 + (extra_iterations / self.max_extra_iterations)
+        
+        return weights
+    
+    def get_sampling_statistics(self) -> Dict[str, float]:
+        """Get statistics about current sampling distribution."""
+        if not self.loss_history:
+            return {}
+        
+        stats = {}
+        total_extra = 0
+        images_with_extra = 0
+        
+        for i in range(self.dataset_size):
+            extra = self.get_extra_iterations(i)
+            total_extra += extra
+            if extra > 0:
+                images_with_extra += 1
+        
+        stats['total_extra_iterations'] = total_extra
+        stats['images_with_extra_sampling'] = images_with_extra
+        stats['avg_extra_per_image'] = total_extra / max(images_with_extra, 1)
+        stats['fraction_getting_extra'] = images_with_extra / self.dataset_size
+        
+        return stats
 
 
 @dataclass
@@ -88,6 +227,17 @@ class Config:
     ply_steps: List[int] = field(default_factory=lambda: [5_000, 10_000, 20_000])
     # Whether to disable video generation during training and evaluation
     disable_video: bool = True
+
+    # Adaptive sampling for high-loss images
+    adaptive_sampling: bool = False
+    # Maximum additional iterations per epoch for high-loss images
+    max_extra_iterations: int = 10
+    # Loss history window size for computing moving averages
+    loss_history_window: int = 100
+    # Minimum loss difference to trigger additional sampling (relative to mean)
+    loss_threshold_factor: float = 1.2
+    # Enable verbose adaptive sampling logging
+    adaptive_sampling_verbose: bool = False
 
     # Initialization strategy
     init_type: str = "sfm"
@@ -469,6 +619,16 @@ class Runner:
         else:
             raise ValueError(f"Unknown LPIPS network: {cfg.lpips_net}")
 
+        # Adaptive sampler
+        self.adaptive_sampler = None
+        if cfg.adaptive_sampling:
+            self.adaptive_sampler = AdaptiveSampler(
+                dataset_size=len(self.trainset),
+                max_extra_iterations=cfg.max_extra_iterations,
+                loss_history_window=cfg.loss_history_window,
+                loss_threshold_factor=cfg.loss_threshold_factor
+            )
+
         # Viewer
         if not self.cfg.disable_viewer:
             self.server = viser.ViserServer(port=cfg.port, verbose=False)
@@ -584,15 +744,37 @@ class Runner:
                 )
             )
 
-        trainloader = torch.utils.data.DataLoader(
-            self.trainset,
-            batch_size=cfg.batch_size,
-            shuffle=True,
-            num_workers=4,
-            persistent_workers=True,
-            pin_memory=True,
-        )
+        # Create data loader with adaptive sampling if enabled
+        if cfg.adaptive_sampling and self.adaptive_sampler is not None:
+            # Start with uniform sampling, will be updated as losses are tracked
+            weights = self.adaptive_sampler.get_sampling_weights()
+            sampler = WeightedRandomSampler(
+                weights=weights, 
+                num_samples=len(self.trainset) * (1 + cfg.max_extra_iterations),
+                replacement=True
+            )
+            trainloader = torch.utils.data.DataLoader(
+                self.trainset,
+                batch_size=cfg.batch_size,
+                sampler=sampler,
+                num_workers=4,
+                persistent_workers=True,
+                pin_memory=True,
+            )
+        else:
+            trainloader = torch.utils.data.DataLoader(
+                self.trainset,
+                batch_size=cfg.batch_size,
+                shuffle=True,
+                num_workers=4,
+                persistent_workers=True,
+                pin_memory=True,
+            )
         trainloader_iter = iter(trainloader)
+        
+        # Track steps per epoch for adaptive sampling
+        steps_per_base_epoch = len(self.trainset) // cfg.batch_size
+        epoch_step_count = 0
 
         # Training loop.
         global_tic = time.time()
@@ -722,6 +904,31 @@ class Runner:
                 tvloss = 10 * total_variation_loss(self.bil_grids.grids)
                 loss += tvloss
 
+            # Track loss for adaptive sampling
+            if cfg.adaptive_sampling and self.adaptive_sampler is not None:
+                # Calculate valid pixel counts for normalization
+                if masks is not None:
+                    # Count valid pixels (where mask is True)
+                    valid_pixels = masks.sum().item()
+                    total_pixels = masks.numel()
+                else:
+                    # All pixels are valid if no mask
+                    valid_pixels = pixels.numel() // pixels.shape[-1]  # Total pixels / channels
+                    total_pixels = valid_pixels
+                
+                # Get the actual image index from the dataset
+                for i, img_id in enumerate(image_ids):
+                    actual_image_id = img_id.item()
+                    # Pass separate L1 and SSIM losses with pixel counts for proper normalization
+                    self.adaptive_sampler.update_loss(
+                        actual_image_id, 
+                        l1loss.item(), 
+                        ssimloss.item(),
+                        valid_pixels,
+                        total_pixels
+                    )
+                    self.adaptive_sampler.record_sample(actual_image_id)
+
             # regularizations
             if cfg.opacity_reg > 0.0:
                 loss += cfg.opacity_reg * torch.sigmoid(self.splats["opacities"]).mean()
@@ -737,6 +944,11 @@ class Runner:
                 # monitor the pose error if we inject noise
                 pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
                 desc += f"pose err={pose_err.item():.6f}| "
+            if cfg.adaptive_sampling and self.adaptive_sampler is not None and step % (cfg.tb_every * 10) == 0:
+                # Show adaptive sampling stats occasionally
+                sampling_stats = self.adaptive_sampler.get_sampling_statistics()
+                if sampling_stats:
+                    desc += f"adaptive: {sampling_stats.get('images_with_extra_sampling', 0):.0f}/{len(self.trainset)} extra| "
             pbar.set_description(desc)
 
             # write images (gt and render)
@@ -759,6 +971,11 @@ class Runner:
                     self.writer.add_scalar("train/depthloss", depthloss.item(), step)
                 if cfg.use_bilateral_grid:
                     self.writer.add_scalar("train/tvloss", tvloss.item(), step)
+                if cfg.adaptive_sampling and self.adaptive_sampler is not None:
+                    # Log adaptive sampling statistics
+                    sampling_stats = self.adaptive_sampler.get_sampling_statistics()
+                    for stat_name, stat_value in sampling_stats.items():
+                        self.writer.add_scalar(f"adaptive_sampling/{stat_name}", stat_value, step)
                 if cfg.tb_save_image:
                     canvas = torch.cat([pixels, colors], dim=2).detach().cpu().numpy()
                     canvas = canvas.reshape(-1, *canvas.shape[2:])
@@ -893,6 +1110,42 @@ class Runner:
                 )
             else:
                 assert_never(self.cfg.strategy)
+
+            # Update adaptive sampling periodically
+            epoch_step_count += 1
+            if cfg.adaptive_sampling and self.adaptive_sampler is not None:
+                # Check if we've completed a base epoch
+                if epoch_step_count >= steps_per_base_epoch:
+                    epoch_step_count = 0
+                    self.adaptive_sampler.new_epoch()
+                    
+                    # Update sampler weights every few epochs to avoid too frequent updates
+                    if (step // steps_per_base_epoch) % 5 == 0:  # Update every 5 epochs
+                        weights = self.adaptive_sampler.get_sampling_weights()
+                        sampler = WeightedRandomSampler(
+                            weights=weights, 
+                            num_samples=len(self.trainset) * (1 + cfg.max_extra_iterations),
+                            replacement=True
+                        )
+                        trainloader = torch.utils.data.DataLoader(
+                            self.trainset,
+                            batch_size=cfg.batch_size,
+                            sampler=sampler,
+                            num_workers=4,
+                            persistent_workers=True,
+                            pin_memory=True,
+                        )
+                        trainloader_iter = iter(trainloader)
+                        
+                        if cfg.adaptive_sampling_verbose and world_rank == 0:
+                            sampling_stats = self.adaptive_sampler.get_sampling_statistics()
+                            print(f"Step {step}: Updated adaptive sampling. Stats: {sampling_stats}")
+                            # Show top 10 images with highest extra iterations
+                            image_extras = [(i, self.adaptive_sampler.get_extra_iterations(i)) 
+                                          for i in range(len(self.trainset))]
+                            image_extras.sort(key=lambda x: x[1], reverse=True)
+                            top_images = image_extras[:10]
+                            print(f"Top images getting extra iterations: {top_images}")
 
             # eval the full set
             if step in [i - 1 for i in cfg.eval_steps]:
@@ -1259,6 +1512,17 @@ if __name__ == "__main__":
                 opacity_reg=0.01,
                 scale_reg=0.01,
                 strategy=MCMCStrategy(verbose=True),
+            ),
+        ),
+        "adaptive": (
+            "Gaussian splatting training with adaptive sampling that biases high-loss images.",
+            Config(
+                strategy=DefaultStrategy(verbose=True),
+                adaptive_sampling=True,
+                max_extra_iterations=10,
+                loss_history_window=50,
+                loss_threshold_factor=1.2,
+                adaptive_sampling_verbose=True,
             ),
         ),
     }
