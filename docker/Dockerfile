@@ -38,8 +38,8 @@ RUN pip install --no-cache-dir git+https://github.com/nerfstudio-project/gsplat.
 
 WORKDIR /workspace/gsplat
 
-# Custom requirements file fixes issues with some libraries
-COPY requirements.txt examples/requirements.txt
+# Copy the examples requirements file
+COPY examples/requirements.txt examples/requirements.txt
 
 # Install gsplat examples requirements
 RUN pip install --no-cache-dir -r examples/requirements.txt
